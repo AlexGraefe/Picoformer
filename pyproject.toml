@@ -19,6 +19,9 @@ dependencies = [
     "tqdm>=4.67.1",
     "transformers>=5.8.0",
     "accelerate>=1.14.0",
+    "peft>=0.20.0",
+    "bitsandbytes>=0.50.2",
+    "trl>=1.18.2",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +31,8 @@ eval = [
 
 [project.scripts]
 picoformer-train = "picoformer.train:main"
+picoformer-finetune = "picoformer.finetune:main"
+picoformer-vibe-chat = "picoformer.vibe_chat:main"
 picoformer-sweep = "picoformer.sweep:main"
 picoformer-scaling = "picoformer.scaling:main"
 picoformer-analyze-scaling = "picoformer.analyze_scaling:main"

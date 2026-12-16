@@ -1,0 +1,54 @@
+# QLoRA chat SFT of Qwen3.5-4B-Base with transformers + PEFT + bitsandbytes + TRL.
+# uv run torchrun --nproc-per-node 2 -m picoformer.finetune_hf --config config/finetune_qlora_qwen3_5_4b.yaml
+model:
+  name: Qwen/Qwen3.5-4B-Base  # loaded as text-only Qwen3_5ForCausalLM
+  tokenizer: null  # null uses model.name (Qwen chat template)
+  attn_implementation: sdpa
+
+# 4-bit NF4 frozen base weights; set to null for plain bf16 LoRA.
+quantization:
+  load_in_4bit: true
+  bnb_4bit_quant_type: nf4
+  bnb_4bit_use_double_quant: true
+  bnb_4bit_compute_dtype: bfloat16
+
+dataset:
+  # Rows with user/assistant columns or a messages list; loss on the final assistant reply.
+  path: kd13/EngineeringConcepts-Instruct-v1
+  name: null
+  train_split: train[:95%]
+  validation_split: train[95%:]  # null disables validation
+  max_length: 1024
+
+# Render an empty <think></think> block, matching vibe_chat.py (enable_thinking=False).
+chat_template_kwargs:
+  enable_thinking: false
+eos_token: <|im_end|>  # end of an assistant turn; saved with the tokenizer for generation
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  # Every linear layer of attention, linear attention and MLP (PEFT's all-linear excludes lm_head).
+  target_modules: all-linear
+
+training:
+  batch_size: 16  # effective samples per optimizer step across all GPUs
+  micro_batch_size: 2  # per GPU per forward/backward pass
+  learning_rate: 0.0002
+  epochs: 1
+  warmup_steps: 50
+  weight_decay: 0.0
+  gradient_checkpointing: true
+  logging_steps: 10
+  eval_steps: 200  # also the checkpoint interval
+  save_total_limit: 2
+  num_workers: 2
+  seed: 42
+
+output_dir: /data/qwen3_5_4b_qlora_engineering
+resume_from_checkpoint: null
+wandb:
+  project: LLM_Test
+  entity: federated_learning_multi_hop
+  name: qwen3_5_4b_qlora_engineering

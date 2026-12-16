@@ -1,0 +1,66 @@
+# uv run python -m picoformer.finetune --config config/finetune_lora_engineering.yaml --nproc-per-node 2
+model:
+  # Hub ID, raw NeMo pretraining checkpoint, or .../model/consolidated.
+  # Raw checkpoints are automatically consolidated before training.
+  pretrained_model_name_or_path: /data/PicoformerV2/checkpoints/epoch_0_step_566499
+  torch_dtype: bfloat16
+  attn_implementation: sdpa
+  force_hf: false
+
+tokenizer:
+  # null uses model.pretrained_model_name_or_path. For Picoformer checkpoints,
+  # use HuggingFaceTB/SmolLM2-135M-Instruct (same vocabulary, with a chat template).
+  pretrained_model_name_or_path: HuggingFaceTB/SmolLM2-135M-Instruct
+  chat_template: null  # Optional literal Jinja template override.
+
+dataset:
+  # mixed = 50:50 everyday conversations / Trump interviews by conversation count.
+  # Repeats the smaller source; validation uses everyday conversations test_sft.
+  # CLI: --dataset mixed, --dataset hf, or --dataset pookie3000/trump-interviews.
+  path: kd13/EngineeringConcepts-Instruct-v1  # single-turn user/assistant; train[:95%] / train[95%:]
+  name: null
+  # Splits default to train_sft/test_sft for HF; train/no validation for Trump.
+  # In mixed mode, split overrides apply only to the everyday conversations source.
+  # Optional overrides (validation_split: null disables validation):
+  # train_split: train
+  # validation_split: validation
+  validation_path: null  # null uses path; use separate files for local train/val JSONL
+  format: chat  # chat: messages (role/content) or conversations (from/value)
+  # For format: instruction, e.g. {question: instruction, context: input, answer: output}
+  column_mapping: null
+
+training:
+  batch_size: 16  # Effective samples per optimizer step across ALL GPUs.
+  micro_batch_size: 4  # Samples per GPU per forward/backward pass; controls memory.
+  learning_rate: 0.0002
+  epochs: 2  # ~24.6k training rows; the 2k-row chat run overfit after ~2 epochs
+  max_seq_length: 1024
+  warmup_steps: null  # NeMo derives min(1000, total_optimizer_steps // 10).
+  min_lr_ratio: 0.0  # Cosine ends at learning_rate * min_lr_ratio.
+  weight_decay: 0.01
+  seed: 42
+  num_workers: 2
+
+lora:
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  # all = every linear layer, including lm_head; embeddings/norms/convs stay frozen.
+  # Or a list of names/wildcards, e.g. [q_proj, v_proj], ['*.layers.0.*_proj'].
+  target_modules: all
+  # With target_modules: all, optionally exclude names/wildcards, e.g. [lm_head].
+  exclude_modules: []
+  use_dora: false
+
+checkpoint:
+  # Checkpoints, training/validation metrics, and generated automodel.yaml.
+  checkpoint_dir: /data/picoformerV2_sft_engineering
+  save_consolidated: final
+# Null intervals let NeMo save and validate at each epoch end and the final step.
+checkpoint_every_steps: null
+validation_every_steps: null
+# Set to null to disable Weights & Biases logging.
+wandb:
+  project: LLM_Test
+  entity: federated_learning_multi_hop
+  name: picoformer_lora_engineering

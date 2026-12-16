@@ -27,14 +27,15 @@ class PresencePenaltyLogitsProcessor:
         )
 
 
-def load_cpu_model(model_dir: Path):
+def load_cpu_model(model_dir: str | Path, *, local_files_only: bool = True):
     """Load float32 weights, including Qwen3.5's CPU-compatible operators."""
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    config = AutoConfig.from_pretrained(model_dir, local_files_only=True)
+    config = AutoConfig.from_pretrained(model_dir, local_files_only=local_files_only)
     cpu_operators = nullcontext()
-    if config.model_type == "qwen3_5_text":
+    # Hub Qwen3.5 checkpoints use a multimodal config wrapping a qwen3_5_text config.
+    if config.get_text_config().model_type == "qwen3_5_text":
         from transformers.models.qwen3_5 import modeling_qwen3_5
 
         # Installed FLA/causal-conv1d kernels are CUDA-only; even constructing
@@ -53,7 +54,7 @@ def load_cpu_model(model_dir: Path):
         model = AutoModelForCausalLM.from_pretrained(
             model_dir,
             config=config,
-            local_files_only=True,
+            local_files_only=local_files_only,
             dtype=torch.float32,
             device_map="cpu",
             attn_implementation="eager",
@@ -67,7 +68,7 @@ def main() -> None:
         "checkpoint", type=Path,
         help="saved epoch_<N>_step_<N> directory or consolidated Hugging Face model",
     )
-    parser.add_argument("--prompt", default="Today the weather forecast is")
+    parser.add_argument("--prompt", default="Mechanical engineering")
     parser.add_argument("--max-new-tokens", type=int, default=512)
     # Qwen3.5's recommended general thinking-mode sampling parameters.
     parser.add_argument("--temperature", type=float, default=1.0,

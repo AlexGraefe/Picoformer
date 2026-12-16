@@ -1,0 +1,28 @@
+# GRPO on the locally cached instruct model. Default to one GPU.
+model: Qwen/Qwen3.5-4B
+revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+cache_dir: /data/models
+output_dir: outputs/countdown/main
+seed: 2026
+train_per_size: 1024  # each of 3 and 4 operands
+eval_per_size: 256    # each of 3, 4 and 5 operands
+eval_batch_size: 16
+max_completion_length: 48
+lora:
+  r: 16
+  lora_alpha: 32
+  target_modules: [q_proj, v_proj, in_proj_qkv, out_proj]
+training:
+  max_steps: 256
+  per_device_train_batch_size: 16  # single-GPU value, divided among torchrun ranks
+  gradient_accumulation_steps: 2
+  num_generations: 4
+  temperature: 1.0
+  scale_rewards: none  # center per group, preserve the smaller validity incentive
+  beta: 0.005
+  learning_rate: 0.00003
+  warmup_steps: 5
+  lr_scheduler_type: cosine
+  logging_steps: 4
+  save_steps: 64
+  save_total_limit: 2

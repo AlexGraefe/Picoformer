@@ -1,5 +1,181 @@
 # Picoformer
 
+## Countdown with Qwen3.5-4B and TRL
+
+The [Countdown experiment](docs/countdown.md) trains a LoRA adapter on one GPU
+using only arithmetic rewards. It measures greedy accuracy before and after GRPO
+on the same unseen puzzles and tests transfer to five-number puzzles.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 HF_HUB_OFFLINE=1 uv run --no-sync python -m picoformer.countdown_grpo
+```
+
+Use device `0` on a single-card machine. The [configuration](config/countdown.yaml)
+points at the cached instruct checkpoint in `/data/models`.
+
+## LoRA fine-tuning
+
+Edit `config/finetune_lora.yaml`, then launch the same NeMo AutoModel training
+recipe used for pretraining:
+
+```bash
+uv run python -m picoformer.finetune --config config/finetune_lora.yaml --nproc-per-node 2
+```
+
+The installed command is `picoformer-finetune`. Add `--dry-run` to write
+`/data/picoformerV2_sft/automodel.yaml` without downloads, consolidation, or training. The generated
+YAML defaults to `checkpoint.checkpoint_dir/automodel.yaml`; use `--output-config`
+to override it. This is a
+generated file; edit the source YAML for subsequent runs. Unknown training
+settings are rejected to catch typos and duplicate batch/LR settings.
+
+Weights & Biases logging is enabled by default in the `LLM_Test` project under
+`federated_learning_multi_hop`, with run name `picoformer_lora_finetune`. NeMo logs
+the run configuration, training/validation loss, learning rate, gradient norm,
+memory usage, and token throughput. Authenticate with `uv run wandb login` before
+training. Customize `wandb.project`, `wandb.entity`, and `wandb.name` in the YAML;
+set `wandb: null` to disable logging or `WANDB_MODE=offline` to record locally.
+
+- `training.batch_size`: effective samples per optimizer step across all GPUs.
+- `training.micro_batch_size`: samples per GPU per forward/backward pass.
+  Accumulation is derived as `batch_size / (micro_batch_size * GPU count)`;
+  this must be an integer. Both dataloaders use the same microbatch size.
+- `training.learning_rate`, `training.epochs`: AdamW peak LR and total epochs.
+  NeMo derives optimizer steps from the actual dataset and accumulation, then
+  applies cosine decay to `learning_rate * min_lr_ratio`. With `warmup_steps:
+  null`, warmup is `min(1000, total_steps // 10)`; an explicit warmup must be
+  shorter than the run. Partial final batches can be smaller than `batch_size`.
+- `lora.rank`, `alpha`, `dropout`, `use_dora`: adapter configuration.
+  `target_modules: all` adapts all linear layers, including `lm_head`.
+  Embeddings, normalization, convolution weights, and other base parameters
+  remain frozen. Use `target_modules: [q_proj, v_proj]` or wildcard paths such
+  as `['*.layers.0.*_proj']` to select layers. With `all`, use
+  `exclude_modules: [lm_head]` to omit layers. These use NeMo's native
+  [LoRA support](https://docs.nvidia.com/nemo/automodel/latest/recipes-e2e-examples/sft-peft).
+
+The runnable default model is `HuggingFaceTB/SmolLM2-135M-Instruct`. To adapt
+your pretrained Picoformer, pass its checkpoint directly:
+
+```bash
+uv run python -m picoformer.finetune \
+  --model /path/to/epoch_0_step_499 --nproc-per-node 2
+```
+
+Both `--model` and `model.pretrained_model_name_or_path` accept a raw NeMo
+checkpoint, its `model/` subdirectory, a consolidated HF directory, or a Hub ID.
+The launcher automatically exports raw NeMo shards to the checkpoint's
+`model/consolidated/` before launching AutoModel. Existing consolidated exports
+are reused. Original pretraining shards remain intact. `--dry-run` reports any
+required export and writes YAML pointing to its planned destination, without
+performing the export. Incomplete checkpoints fail before training starts.
+
+The fine-tuning YAML already sets
+`tokenizer.pretrained_model_name_or_path: HuggingFaceTB/SmolLM2-135M-Instruct`
+for Picoformer models pretrained with the SmolLM2 vocabulary. For other models,
+choose a tokenizer with the matching vocabulary and a chat template, or supply
+a literal Jinja template in `tokenizer.chat_template`. The tokenizer and its
+template are saved by NeMo with the fine-tuning checkpoints.
+
+The default dataset is a **50:50 mix by conversation count** of
+[`HuggingFaceTB/everyday-conversations-llama3.1-2k`](https://huggingface.co/datasets/HuggingFaceTB/everyday-conversations-llama3.1-2k)
+(`train_sft`) and
+[`pookie3000/trump-interviews`](https://huggingface.co/datasets/pookie3000/trump-interviews)
+(`train`). After filtering prompt-only rows, each epoch contains all examples
+from the larger source and repeats the smaller source to match its size.
+The mix is reproducible with `training.seed` and shuffled during training.
+Validation uses only everyday conversations (`test_sft`). Set `dataset.path: mixed`
+or use the mixed CLI preset; either source can also be selected alone:
+
+```bash
+uv run python -m picoformer.finetune --dataset mixed --nproc-per-node 2
+uv run python -m picoformer.finetune --dataset hf --nproc-per-node 2
+uv run python -m picoformer.finetune --dataset pookie3000/trump-interviews --nproc-per-node 2
+uv run python -m picoformer.finetune --dataset kd13/EngineeringConcepts-Instruct-v1 --nproc-per-node 2
+```
+
+The engineering option uses
+[`kd13/EngineeringConcepts-Instruct-v1`](https://huggingface.co/datasets/kd13/EngineeringConcepts-Instruct-v1),
+whose single-turn `user` / `assistant` columns are converted to chat messages
+(any chat dataset with these columns works the same way). It splits `train` into
+`train[:95%]` / `train[95%:]`. `config/finetune_lora_engineering.yaml` runs it from the
+PicoformerV2 checkpoint for 2 epochs into `/data/picoformerV2_sft_engineering`.
+
+The Trump option uses
+[`pookie3000/trump-interviews`](https://huggingface.co/datasets/pookie3000/trump-interviews)
+with the first 90% of `train` for training and the last 10% held out for
+validation (`train[:90%]` / `train[90%:]`). This fixed split follows dataset row
+order, before filtering prompt-only rows. Validation loss is reported at epoch
+ends and the final step, and saved to `validation.jsonl` in the checkpoint directory.
+`--dataset` replaces the YAML dataset section with the selected preset. You can
+also change only `dataset.path` in `config/finetune_lora.yaml`; the split defaults
+follow the selected dataset. Explicit `train_split` / `validation_split` settings
+override those defaults; in mixed mode they apply to the everyday conversations
+source while Trump uses `train`. Use a separate `checkpoint.checkpoint_dir` for each run,
+or `--force-overwrite` to archive the previous run before switching datasets.
+
+For other datasets, change `dataset.path`, `name`, and the split names.
+`format: chat` accepts `messages` containing `role`/`content` turns or
+`conversations` containing either `from`/`value` or `role`/`content`.
+Chat rows without an assistant message are removed before batching, with the
+removed count logged; an entirely prompt-only dataset fails before training.
+NeMo masks user/system tokens and supervises assistant turns, with truncation
+at `training.max_seq_length` and padding within each microbatch.
+
+For datasets with separate instruction and answer columns, use:
+
+```yaml
+dataset:
+  path: your-org/your-dataset
+  train_split: train
+  validation_split: validation
+  format: instruction
+  column_mapping: {question: instruction, context: input, answer: output}
+```
+
+Omit `context` if the dataset has no input/context column. Local JSON/JSONL
+files also work; set `validation_path` to a separate validation file because
+NeMo ignores split names for local JSON. Set `validation_split: null` to
+disable validation. This launcher uses finite datasets and single-node FSDP2.
+
+Checkpoints, training/validation metrics, and the generated YAML default to
+`/data/picoformerV2_sft`, with saving and
+validation at epoch ends and the final step. The saved model weights are LoRA
+adapters; retain the base model for inference. `--resume-from /path/to/checkpoint`
+restores a **LoRA run's** training state; use the model path above to start from
+a pretraining checkpoint. NeMo otherwise auto-resumes from its checkpoint
+directory. Add `--force-overwrite` to start fresh from the configured base model:
+
+```bash
+uv run python -m picoformer.finetune --nproc-per-node 2 --force-overwrite
+```
+
+This moves previous checkpoints, checkpoint pointers, and training/validation
+metric logs to a sibling `<checkpoint_dir>.backup-*` directory, then reuses the
+configured output directory. It also ignores any YAML `checkpoint.restore_from`.
+It cannot be combined with `--resume-from`. With `--dry-run`, the launcher reports
+the planned backup without moving files; it still writes the generated YAML.
+
+## QLoRA fine-tuning of Hugging Face models
+
+`picoformer/finetune_hf.py` fine-tunes Hub models such as `Qwen/Qwen3.5-4B-Base`
+with the standard Hugging Face stack: transformers, PEFT, bitsandbytes and TRL's
+`SFTTrainer` (not NeMo AutoModel). The base model is loaded in 4-bit NF4 and
+LoRA adapters (all linear layers) train in bf16; each GPU holds a full quantized
+copy (DDP).
+
+```bash
+uv run torchrun --nproc-per-node 2 -m picoformer.finetune_hf --config config/finetune_qlora_qwen3_5_4b.yaml
+uv run python vibe_chat.py /data/qwen3_5_4b_qlora_engineering
+```
+
+Rows need `user`/`assistant` columns or a `messages` list; loss covers only the
+final assistant reply. `chat_template_kwargs: {enable_thinking: false}` renders
+the same empty `<think></think>` block that `vibe_chat.py` uses, and `eos_token:
+<|im_end|>` is saved with the tokenizer so generation stops at the end of a turn.
+Validation runs every `eval_steps`; the lowest-validation-loss adapter is saved to
+`output_dir`. Set `quantization: null` for plain bf16 LoRA. Use `--max-steps 3`
+for a smoke test.
+
 ## Training with a token budget
 
 Set `num_tokens_B` in `config/optimal_training_config.yaml` to the desired token
@@ -70,6 +246,39 @@ Checkpoints and training/validation logs go to `checkpoint.checkpoint_dir` with
 name ending in `_ablation`, with local files in the generated config directory
 (or the configured `wandb.dir` with `_ablation` appended). Add `--dry-run` to
 inspect the generated config without starting training.
+
+## Chat with the instruction-tuned model
+
+```bash
+uv run python vibe_chat.py
+```
+
+This selects the latest complete SFT checkpoint in `/data/picoformerV2_sft`.
+You can also select a checkpoint explicitly:
+
+```bash
+uv run python vibe_chat.py /data/picoformerV2_sft/epoch_0_step_499
+```
+
+`uv run python -m picoformer.vibe_chat` and `picoformer-vibe-chat` run the same
+script. It loads the saved SFT tokenizer and chat template, attaches the LoRA
+adapter to its recorded base model, and streams replies on CPU with four threads.
+This follows NeMo's supported
+[HF PEFT inference path](https://docs.nvidia.com/nemo/automodel/latest/recipes-e2e-examples/sft-peft).
+Adapter directories and consolidated full instruction models also work.
+Use `--base-model /path/to/pretraining/checkpoint` if the base model has moved;
+raw NeMo base checkpoints are automatically consolidated. If the SFT tokenizer
+is missing, specify its exact directory or Hub ID using `--tokenizer`.
+
+Conversation history is included in each turn. `/reset` (or `/clear`) starts a
+new conversation; `/quit`, `/exit`, Ctrl-D, or Ctrl-C exits. Replies stop at EOS
+or `--max-new-tokens` (default 256). When context fills, the script removes the
+oldest complete exchanges while retaining the system message and current user
+message. A single oversized message is rejected rather than truncated.
+
+Optional controls include `--system-prompt "Be brief."`, `--temperature 0` for
+greedy decoding, `--top-p`, `--top-k`, `--repetition-penalty`, `--num-threads`, and
+`--max-context-tokens` to cap the prompt-plus-reply budget.
 
 ## Quick CPU generation check
 
