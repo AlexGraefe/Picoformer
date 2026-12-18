@@ -1,0 +1,17 @@
+source: outputs/countdown/4b-thinking-20261216-175836
+initial_adapter: outputs/countdown/4b-extend/adapter
+output_dir: outputs/countdown/512-efficient
+train_seed: 3128
+mask_forced_close: true
+thinking_budget: 512
+eval_thinking_budget: 512
+eval_batch_size: 64
+efficiency_bonus: 0.18
+training:
+  max_steps: 64
+  warmup_steps: 4
+  learning_rate: 0.000025
+  temperature: 1.0
+  beta: 0.0
+  logging_steps: 1
+  save_steps: 32

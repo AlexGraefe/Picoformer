@@ -35,7 +35,7 @@ def reachable(numbers: tuple[int, ...]) -> frozenset[int]:
     return frozenset(results)
 
 
-def make_splits(seed: int, train_per_size: int, eval_per_size: int) -> dict[str, list[dict]]:
+def make_splits(seed: int, train_per_size: int, eval_per_size: int, train_max_numbers=(20, 20)) -> dict[str, list[dict]]:
     """Reserve evaluation multisets first, independently of the training budget."""
     if min(train_per_size, eval_per_size) < 1:
         raise ValueError("Split sizes must be positive")
@@ -46,6 +46,11 @@ def make_splits(seed: int, train_per_size: int, eval_per_size: int) -> dict[str,
         rng.shuffle(pool)
         counts = [("test", eval_per_size), ("train", train_per_size)] if size < 5 else [("hard", eval_per_size)]
         for split, count in counts:
+            if split == "train" and train_max_numbers[size - 3] > 20:
+                upper = train_max_numbers[size - 3]
+                pool.extend(values for values in combinations_with_replacement(range(1, upper + 1), size)
+                            if values[-1] > 20)
+                rng.shuffle(pool)
             for _ in range(count):
                 while pool:
                     values = pool.pop()
@@ -125,8 +130,10 @@ def score(expression: str, numbers: list[int], target: int) -> float:
     return 1.0 if value == target else 0.1
 
 
-def countdown_reward(completions, numbers, target, log_metric=None, **kwargs):
+def countdown_reward(completions, numbers, target, log_metric=None, *, thinking=False, **kwargs):
     """TRL supplies plain strings for our pre-rendered Qwen chat prompts."""
+    if thinking:
+        completions = [text.partition("</think>")[2] for text in completions]
     rewards = [score(*row) for row in zip(completions, numbers, target, strict=True)]
     if log_metric is not None:
         log_metric("solve_rate", mean(r == 1.0 for r in rewards))

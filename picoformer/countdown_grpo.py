@@ -5,25 +5,27 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+from collections import Counter
 from datetime import datetime
 from importlib.metadata import version
-from math import comb
+from math import comb, isfinite
 from pathlib import Path
 from statistics import mean
 
 from omegaconf import OmegaConf
 
-from picoformer.countdown import countdown_reward, make_splits, prompt, score
+from picoformer.countdown import countdown_reward, evaluate_expression, make_splits, prompt, score
 
 
 def write_json(path: Path, data) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n")
 
 
-def render(tokenizer, problem: dict) -> str:
+def render(tokenizer, problem: dict, enable_thinking=False, *, prompt_fn=prompt) -> str:
     return tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt(problem)}],
-        add_generation_prompt=True, enable_thinking=False, tokenize=False,
+        [{"role": "user", "content": prompt_fn(problem)}],
+        add_generation_prompt=True, enable_thinking=enable_thinking, tokenize=False,
     )
 
 
@@ -103,7 +105,7 @@ def compare(before: list[dict], after: list[dict]) -> dict:
 def rescore(directory: Path) -> dict:
     """Rebuild the splits and score raw answers without trusting saved correctness flags."""
     cfg = OmegaConf.load(directory / "config.yaml")
-    splits = make_splits(cfg.seed, cfg.train_per_size, cfg.eval_per_size)
+    splits = make_splits(cfg.seed, cfg.train_per_size, cfg.eval_per_size, cfg.get("train_max_numbers", (20, 20)))
     if splits != json.loads((directory / "problems.json").read_text()):
         raise ValueError("Saved problems differ from the seeded split")
     rows = evaluation_rows(splits)
@@ -134,27 +136,192 @@ def training_options(training, world_size: int) -> dict:
     return options
 
 
+def policy_mask(completion_ids, budget, end, closing_length, answer_tokens=None):
+    """Keep forced closing tokens in attention, but exclude them from policy gradients."""
+    import torch
+
+    mask = torch.ones_like(completion_ids)
+    forced = ~(completion_ids[:, :budget] == end).any(dim=1)
+    mask[forced, budget:budget + closing_length] = 0
+    if answer_tokens is not None:
+        first_end = (completion_ids == end).int().argmax(dim=1)
+        positions = torch.arange(completion_ids.shape[1], device=mask.device)
+        mask[~forced[:, None] & (positions > first_end[:, None] + answer_tokens)] = 0
+    return mask
+
+
+_PAIR = re.compile(r"(?:^|[\n$,:;])\s*(\d{1,2})\s*([+*/-])\s*(\d{1,2})\s*=\s*(-?\d{1,4})(?=\s*(?:[$\n,;]|[.](?!\d)|$))")
+
+
+def verified_pairs(trace, numbers):
+    """Count distinct, true binary equations on available inputs in the reasoning."""
+    available = Counter(numbers)
+    seen = set()
+    for lhs, op, rhs, result in _PAIR.findall(trace):
+        a, b = int(lhs), int(rhs)
+        if not available[a] or available[b] < 1 + (a == b):
+            continue
+        if lhs != str(a) or rhs != str(b):
+            continue
+        if evaluate_expression(lhs + op + rhs, [a, b]) == int(result):
+            if op in "+*" and b < a:
+                a, b = b, a
+            seen.add((a, op, b))
+    return len(seen)
+
+
+def compactness(trace, ids):
+    """Discount prose and repeated spans. Very short or empty traces get no bonus."""
+    if len(ids) < 64:
+        return 0.0
+    windows = len(ids) - 11
+    repeated = windows - len({tuple(ids[i:i + 12]) for i in range(windows)})
+    words = len(re.findall(r"[a-zA-Z]+", trace))
+    return max(0.0, 1 - (4 * words + 2 * repeated) / len(ids))
+
+
+def efficiency_reward(rewards, completion_ids, end, budget, bonus, log_metric=None, *,
+                      pair_bonus=0.0, compact_bonus=0.0, completions=None, numbers=None):
+    """Reward saved reasoning tokens only on exact solutions, with a quarter-budget grace zone."""
+    if not all(isfinite(b) and b >= 0 for b in (bonus, pair_bonus, compact_bonus)):
+        raise ValueError("Efficiency bonus must be finite and nonnegative")
+    lengths = [min(ids.index(end), budget) if end in ids else budget for ids in completion_ids]
+    if log_metric is not None:
+        log_metric("thinking_tokens", mean(lengths))
+        log_metric("budget_hit_rate", mean(n == budget for n in lengths))
+    shaped = []
+    counts = []
+    compact = []
+    for i, (r, n) in enumerate(zip(rewards, lengths, strict=True)):
+        if pair_bonus or compact_bonus:
+            trace = completions[i].partition("</think>")[0]
+            counts.append(verified_pairs(trace, numbers[i]))
+            if compact_bonus:
+                compact.append(compactness(trace, completion_ids[i][:n]))
+        if r == 1:
+            r += bonus * min(1.0, (budget - n) / (0.75 * budget))
+            if pair_bonus:
+                r += pair_bonus * min(1.0, 40 * counts[-1] / max(n, budget / 4))
+            if compact_bonus and counts[-1]:
+                r += compact_bonus * compact[-1]
+        shaped.append(r)
+    if counts and log_metric is not None:
+        log_metric("verified_pairs", mean(counts))
+    if compact and log_metric is not None:
+        log_metric("compactness", mean(compact))
+    return shaped
+
+
 def train(model, tokenizer, rows, cfg, out: Path, options: dict):
+    thinking = cfg.get("enable_thinking", False)
+    budget = cfg.get("thinking_budget", 0) if thinking else 0
+    end = tokenizer.convert_tokens_to_ids("</think>") if budget else None
+
+    def reward(completions, numbers, target, **kwargs):
+        rewards = countdown_reward(completions, numbers, target, thinking=thinking, **kwargs)
+        if cfg.get("record_rollouts", False):
+            group = options["num_generations"]
+            with (out / "rollout_stats.jsonl").open("a") as stream:
+                for i in range(0, len(rewards), group):
+                    if any(numbers[j] != numbers[i] or target[j] != target[i] for j in range(i, i + group)):
+                        raise ValueError("Expected one puzzle per rollout group")
+                    print(json.dumps(dict(numbers=numbers[i], target=target[i], attempts=group,
+                                          solved=rewards[i:i + group].count(1.0))), file=stream)
+        if budget and any(k in cfg for k in ("efficiency_bonus", "pair_bonus", "compact_bonus")):
+            return efficiency_reward(rewards, kwargs["completion_ids"], end, budget,
+                                     cfg.get("efficiency_bonus", 0), kwargs.get("log_metric"),
+                                     pair_bonus=cfg.get("pair_bonus", 0), compact_bonus=cfg.get("compact_bonus", 0),
+                                     completions=completions, numbers=numbers)
+        return rewards
+
+    return train_policy(model, tokenizer, rows, cfg, out, options, prompt_fn=prompt,
+                        reward=reward, thinking=thinking, budget=budget)
+
+
+def train_policy(model, tokenizer, rows, cfg, out, options, *, prompt_fn, reward, thinking, budget):
+    """Run LoRA GRPO with a task-specific prompt and deterministic reward."""
     from datasets import Dataset
-    from peft import LoraConfig
+    from peft import LoraConfig, PeftModel
     from trl import GRPOConfig, GRPOTrainer
 
     model.config.use_cache = False
-    dataset = Dataset.from_list([{**row, "prompt": render(tokenizer, row)} for row in rows])
+    closing = tokenizer.encode("\n</think>\n\n", add_special_tokens=False) if budget else []
+    dataset = Dataset.from_list([
+        {**row, "prompt": render(tokenizer, row, thinking, prompt_fn=prompt_fn)} for row in rows
+    ])
+    train_seed = cfg.get("train_seed", cfg.seed)
     args = GRPOConfig(
-        output_dir=str(out), seed=cfg.seed, data_seed=cfg.seed, report_to="none",
+        output_dir=str(out), seed=train_seed, data_seed=train_seed, report_to="none",
         bf16=True, gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
-        max_completion_length=cfg.max_completion_length, generation_kwargs={"use_cache": True},
-        loss_type="grpo", disable_tqdm=True, ddp_find_unused_parameters=False, **options,
+        max_completion_length=budget + len(closing) + cfg.max_completion_length, generation_kwargs={"use_cache": True},
+        disable_tqdm=True, ddp_find_unused_parameters=False, **{"loss_type": "grpo", **options},
     )
-    trainer = GRPOTrainer(
+    trainer_class = GRPOTrainer
+    if budget and cfg.get("mask_forced_close", False):
+        end = tokenizer.convert_tokens_to_ids("</think>")
+
+        class BudgetTrainer(GRPOTrainer):
+            def _generate_and_score_completions(self, inputs):
+                batch = super()._generate_and_score_completions(inputs)
+                # TRL's tool mask excludes externally supplied tokens from the loss.
+                batch["tool_mask"] = policy_mask(batch["completion_ids"], budget, end, len(closing),
+                                                 cfg.max_completion_length)
+                return batch
+
+        trainer_class = BudgetTrainer
+    peft_config = None
+    if cfg.get("initial_adapter"):
+        model = PeftModel.from_pretrained(model, cfg.initial_adapter, is_trainable=True)
+    else:
+        peft_config = LoraConfig(task_type="CAUSAL_LM", **OmegaConf.to_container(cfg.lora))
+    optimizer = None
+    if cfg.get("muon", False):
+        import torch
+
+        matrices = [p for p in model.parameters() if p.requires_grad]
+        if peft_config is not None or not matrices or any(p.ndim != 2 for p in matrices):
+            raise ValueError("Muon mode expects an existing adapter with only trainable matrices")
+        optimizer = torch.optim.Muon(matrices, lr=args.learning_rate, weight_decay=args.weight_decay,
+                                     adjust_lr_fn="match_rms_adamw")
+    trainer = trainer_class(
         model=model, args=args, processing_class=tokenizer, train_dataset=dataset,
-        reward_funcs=countdown_reward,
-        peft_config=LoraConfig(task_type="CAUSAL_LM", **OmegaConf.to_container(cfg.lora)),
+        reward_funcs=reward,
+        peft_config=peft_config,
+        optimizers=(optimizer, None),
     )
     if trainer.is_world_process_zero():
         trainer.model.print_trainable_parameters()
-    result = trainer.train()
+    if budget:
+        import torch
+        from unittest.mock import patch
+
+        generate = trainer.model.generate
+        end = tokenizer.convert_tokens_to_ids("</think>")
+
+        def generate_with_budget(*args, **kwargs):
+            offset = kwargs["input_ids"].shape[1]
+
+            def close_thinking(input_ids, scores):
+                position = input_ids.shape[1] - offset - budget
+                if 0 <= position < len(closing):
+                    unfinished = ~(input_ids[:, offset:offset + budget] == end).any(dim=1)
+                    scores[unfinished] = -torch.inf
+                    scores[unfinished, closing[position]] = 0
+                return scores
+
+            output = generate(*args, logits_processor=[close_thinking], **kwargs)
+            # TRL cuts at the first EOS. Enforce the answer allowance even on early closes.
+            ids = output[:, offset:]
+            ends = ids[:, :budget] == end
+            cutoff = ends.int().argmax(dim=1) + 1 + cfg.max_completion_length
+            early = ends.any(dim=1) & (cutoff < ids.shape[1])
+            ids[early, cutoff[early]] = tokenizer.eos_token_id
+            return output
+
+        with patch.object(trainer.model, "generate", generate_with_budget):
+            result = trainer.train()
+    else:
+        result = trainer.train()
     trainer.save_model(str(out / "adapter"))
     if trainer.is_world_process_zero():
         write_json(out / "training.json", trainer.state.log_history)
@@ -190,7 +357,7 @@ def run(cfg, state) -> None:
         raise RuntimeError("A BF16-capable CUDA GPU is required")
     options = training_options(cfg.training, state.num_processes)
     set_seed(cfg.seed)
-    splits = make_splits(cfg.seed, cfg.train_per_size, cfg.eval_per_size)
+    splits = make_splits(cfg.seed, cfg.train_per_size, cfg.eval_per_size, cfg.get("train_max_numbers", (20, 20)))
     evaluation = evaluation_rows(splits)
     cfg.output_dir = broadcast_object_list([cfg.output_dir])[0]
     out = Path(cfg.output_dir)

@@ -1,0 +1,15 @@
+# Continue the 10k-step run with fresh AdamW state and the original held-out set.
+source: outputs/countdown/4b-thinking-20261216-175836
+output_dir: outputs/countdown/4b-continue
+mask_forced_close: true
+thinking_budget: 512
+eval_thinking_budget: 4096
+eval_batch_size: 64
+training:
+  max_steps: 32
+  warmup_steps: 3
+  learning_rate: 0.000008
+  temperature: 0.9
+  beta: 0.0
+  logging_steps: 1
+  save_steps: 16

@@ -13,6 +13,18 @@ CUDA_VISIBLE_DEVICES=1 HF_HUB_OFFLINE=1 uv run --no-sync python -m picoformer.co
 Use device `0` on a single-card machine. The [configuration](config/countdown.yaml)
 points at the cached instruct checkpoint in `/data/models`.
 
+## Resistor network synthesis with Qwen3.5-4B
+
+The [resistor experiment](docs/resistors.md) generates solvable circuits and
+scores nested series and parallel expressions with exact arithmetic. The
+zero-shot model found a minimum-size solution on 78 of 128 problems. Run the
+benchmark on one GPU with the cached checkpoint, or add `--train` to train a
+LoRA adapter with GRPO and repeat the same evaluation.
+
+```bash
+HF_HUB_OFFLINE=1 uv run --no-sync python -m picoformer.resistors_grpo --output-dir outputs/resistors/baseline
+```
+
 ## LoRA fine-tuning
 
 Edit `config/finetune_lora.yaml`, then launch the same NeMo AutoModel training

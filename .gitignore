@@ -220,6 +220,7 @@ results/
 /outputs/train/
 /outputs/finetune_lora/
 /outputs/countdown/
+/outputs/resistors/
 
 # Marimo
 marimo/_static/

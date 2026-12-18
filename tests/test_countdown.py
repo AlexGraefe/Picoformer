@@ -50,6 +50,17 @@ class CountdownTest(unittest.TestCase):
         self.assertEqual(rewards, [1.0, 0.1, 0.0])
         self.assertEqual(metrics, {"solve_rate": 1 / 3, "valid_rate": 2 / 3})
 
+    def test_thinking_reward(self):
+        completions = ["reasoning</think>\n(3+3)+8", "3+3+8", "reasoning</think>wrong"]
+        self.assertEqual(countdown_reward(completions, [[3, 3, 8]] * 3, [14] * 3, thinking=True),
+                         [1.0, 0.0, 0.0])
+
+    def test_expanded_training_pool(self):
+        splits = make_splits(2026, 1600, 16, [25, 24])
+        self.assertEqual(splits["test"], make_splits(2026, 4, 16)["test"])
+        keys = {tuple(sorted(row["numbers"])) for row in splits["train"] + splits["test"]}
+        self.assertEqual(len(keys), 3232)
+
     def test_default_splits(self):
         cfg = OmegaConf.load(Path(__file__).resolve().parents[1] / "config/countdown.yaml")
         splits = make_splits(cfg.seed, cfg.train_per_size, cfg.eval_per_size)

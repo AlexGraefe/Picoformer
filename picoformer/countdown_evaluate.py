@@ -19,11 +19,14 @@ def example_indices(test):
             sorted(rng.sample([j for j, p in enumerate(test) if len(p["numbers"]) == size], 5))]
 
 
-def thinking_examples(model, tokenizer, rows):
+def thinking_examples(model, tokenizer, rows, *, budget=None, answer_tokens=128, greedy=False,
+                      prompt_fn=prompt, prediction_fn=prediction):
+    budget = THINK_LIMIT if budget is None else budget
+    sampling = {"do_sample": False} if greedy else dict(do_sample=True, temperature=0.6, top_p=0.95, top_k=20)
     import torch
 
     prompts = [tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt(row)}],
+        [{"role": "user", "content": prompt_fn(row)}],
         add_generation_prompt=True, enable_thinking=True, tokenize=False,
     ) for row in rows]
     inputs = tokenizer(prompts, padding=True, add_special_tokens=False, return_tensors="pt").to(model.device)
@@ -32,17 +35,17 @@ def thinking_examples(model, tokenizer, rows):
     closing = tokenizer.encode("\n</think>\n\n", add_special_tokens=False)
 
     def limit_thinking(input_ids, scores):
-        position = input_ids.shape[1] - offset - THINK_LIMIT
+        position = input_ids.shape[1] - offset - budget
         if 0 <= position < len(closing):
-            unfinished = ~(input_ids[:, offset:offset + THINK_LIMIT] == end).any(dim=1)
+            unfinished = ~(input_ids[:, offset:offset + budget] == end).any(dim=1)
             scores[unfinished] = -torch.inf
             scores[unfinished, closing[position]] = 0
         return scores
 
     with torch.inference_mode():
         output = model.generate(
-            **inputs, do_sample=True, temperature=0.6, top_p=0.95, top_k=20,
-            max_new_tokens=THINK_LIMIT + len(closing) + 128, use_cache=True,
+            **inputs, **sampling,
+            max_new_tokens=budget + len(closing) + answer_tokens, use_cache=True,
             disable_compile=True, logits_processor=[limit_thinking],
         )
     replies = []
@@ -53,8 +56,8 @@ def thinking_examples(model, tokenizer, rows):
         cutoff = tokens.index(end) if end in tokens else len(tokens)
         trace = tokenizer.decode(tokens[:cutoff])
         answer = tokenizer.decode(tokens[cutoff + 1:])
-        replies.append(dict(prediction(row, answer), trace=trace, trace_tokens=min(cutoff, THINK_LIMIT),
-                            forced_close=cutoff >= THINK_LIMIT, finished=finished,
+        replies.append(dict(prediction_fn(row, answer), trace=trace, trace_tokens=min(cutoff, budget),
+                            forced_close=cutoff >= budget, finished=finished,
                             raw=tokenizer.decode(tokens)))
     return replies
 

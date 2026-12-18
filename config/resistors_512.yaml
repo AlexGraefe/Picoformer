@@ -1,0 +1,30 @@
+model: Qwen/Qwen3.5-4B
+revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+cache_dir: null
+seed: 2026
+eval_per_size: 32
+eval_batch_size: 64
+thinking_budget: 512
+max_completion_length: 192
+max_resistors: 16
+train_size: 2048
+train_thinking_budget: 512
+mask_forced_close: true
+lora:
+  r: 16
+  lora_alpha: 32
+  target_modules: [q_proj, v_proj, in_proj_qkv, out_proj]
+training:
+  max_steps: 128
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 8
+  num_generations: 4
+  temperature: 1.05
+  scale_rewards: group
+  beta: 0.02
+  learning_rate: 0.000022
+  warmup_steps: 5
+  lr_scheduler_type: cosine
+  logging_steps: 1
+  save_steps: 64
+  save_total_limit: 2
