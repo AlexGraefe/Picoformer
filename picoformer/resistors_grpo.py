@@ -2,9 +2,12 @@
 
 import argparse
 import json
+from fractions import Fraction
 from functools import partial
+from importlib.metadata import version
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
+from time import perf_counter
 
 from omegaconf import OmegaConf
 
@@ -19,7 +22,9 @@ from picoformer.resistors import (
 def summarize(rows):
     def metrics(subset):
         errors = [r["relative_error"] for r in subset if r["valid"]]
-        return dict(n=len(subset), valid=len(errors), within_1pct=sum(e <= 0.01 for e in errors),
+        within = sum(100 * abs(Fraction(r["resistance"]) - Fraction(r["target"])) <= Fraction(r["target"])
+                     for r in subset if r["valid"])
+        return dict(n=len(subset), valid=len(errors), within_1pct=within,
                     exact=sum(r["exact"] for r in subset), optimal=sum(r["optimal"] for r in subset),
                     forced_close=sum(r["forced_close"] for r in subset),
                     median_valid_error=median(errors) if errors else None)
@@ -29,6 +34,7 @@ def summarize(rows):
         (mixed if needs_mixed_connections(row) else simple).append(row)
     return {
         "all": metrics(rows),
+        "mean_thinking_tokens": mean(r["trace_tokens"] for r in rows) if rows and rows[0].get("trace_tokens") is not None else None,
         "by_minimum": {str(n): metrics([r for r in rows if r["minimum"] == n]) for n in range(2, 6)},
         "by_size_and_connection": {
             str(n): {key: metrics([r for r in subset if r["minimum"] == n])
@@ -73,8 +79,47 @@ def rescore(path):
             if any(saved[key] != value for key, value in row.items()):
                 raise ValueError("Saved problems differ from the seeded benchmark")
             result = prediction(row, saved["answer"], cfg.max_resistors)
-            results.append(dict(result, forced_close=saved["forced_close"]))
+            results.append(dict(result, forced_close=saved["forced_close"], trace_tokens=saved.get("trace_tokens")))
     return summarize(results)
+
+
+def training_reward(cfg, tokenizer, out):
+    """Keep all curriculum metadata on the reward side of the prompt boundary."""
+    end = tokenizer.convert_tokens_to_ids("</think>")
+    group = cfg.training.num_generations
+    budget = cfg.train_thinking_budget
+    bonus = cfg.get("efficiency_bonus", 0)
+    if not 0 <= bonus < 0.5:
+        raise ValueError("Efficiency bonus must be in [0,0.5)")
+
+    def reward(completions, available, target, **kwargs):
+        if cfg.get("part_weight") is not None:
+            scores = curriculum_reward(
+                completions, available, target, part_weight=cfg.part_weight,
+                size_weight=cfg.get("size_weight", 0), partial_scale=cfg.get("partial_scale", 1),
+                max_resistors=cfg.max_resistors, **kwargs,
+            )
+        else:
+            scores = resistor_reward(completions, available, target, max_resistors=cfg.max_resistors, **kwargs)
+        if not (cfg.get("record_rollouts", False) or bonus):
+            return scores
+        lengths = [ids.index(end) if end in ids[:budget] else budget for ids in kwargs["completion_ids"]]
+        for i in range(0, len(completions), group):
+            row = dict(available=available[i], target=target[i], minimum=kwargs["minimum"][i])
+            results = [prediction(row, text.partition("</think>")[2], cfg.max_resistors)
+                       for text in completions[i:i + group]]
+            for j, r in enumerate(results, start=i):
+                if r["optimal"]:
+                    scores[j] += bonus * min(1.0, (budget - lengths[j]) / (0.75 * budget))
+            if cfg.get("record_rollouts", False):
+                stats = {k: sum(r[k] for r in results) for k in ("valid", "exact", "optimal")}
+                tokens = lengths[i:i + group]
+                with (out / "rollouts.jsonl").open("a") as stream:
+                    print(json.dumps(dict(row, **stats, mixed=needs_mixed_connections(row),
+                                          attempts=group, tokens=sum(tokens), forced=tokens.count(budget))), file=stream)
+        return scores
+
+    return reward
 
 
 def main():
@@ -86,6 +131,7 @@ def main():
     parser.add_argument("--thinking-budget", type=int, help="Override evaluation thinking tokens")
     parser.add_argument("--eval-per-size", type=int)
     parser.add_argument("--train", action="store_true", help="Train a new or continued LoRA adapter")
+    parser.add_argument("--training-rows", type=Path, help="Precomputed curriculum inputs")
     parser.add_argument("--adapter", help="Start training from or evaluate a saved adapter")
     parser.add_argument("--skip-baseline", action="store_true", help="Reuse a previously measured base model")
     parser.add_argument("--max-steps", type=int)
@@ -115,8 +161,9 @@ def main():
     if args.train:
         if min(cfg.train_thinking_budget, cfg.training.max_steps, cfg.train_size) < 1:
             parser.error("Training count, steps and thinking budget must be positive")
-        if cfg.get("part_weight") is not None and not cfg.get("curriculum"):
-            parser.error("Component rewards require curriculum sampling")
+        needs_minimum = cfg.get("part_weight") is not None or cfg.get("record_rollouts") or cfg.get("efficiency_bonus")
+        if needs_minimum and not cfg.get("curriculum"):
+            parser.error("Component rewards, efficiency bonuses and rollout logs require curriculum sampling")
         options = training_options(cfg.training, 1)
     from transformers import set_seed
 
@@ -124,7 +171,15 @@ def main():
     rows = evaluation_rows(cfg.seed, cfg.eval_per_size)
     if args.train:
         seed = cfg.get("train_seed", cfg.seed)
-        if cfg.get("curriculum"):
+        if args.training_rows:
+            training = json.loads(args.training_rows.read_text())
+            keys = {(tuple(row["available"]), row["target"]) for row in training}
+            reserved = {tuple(row["available"]) for row in rows}
+            if len(training) != cfg.train_size or len(keys) != cfg.train_size or any(a in reserved for a, _ in keys):
+                raise ValueError("Wrong number of unique prompts or overlap with held-out resistor sets")
+            if any(len(row["components"]) != row["minimum"] for row in training):
+                raise ValueError("Training components must witness the minimum")
+        elif cfg.get("curriculum"):
             training = curriculum_rows(seed, cfg.train_size, rows, **cfg.curriculum)
         else:
             training = training_rows(seed, cfg.train_size, rows)
@@ -145,35 +200,24 @@ def main():
         print(json.dumps(report, indent=2))
     if args.train:
         write_json(out / "training_rows.json", training)
-        end = tokenizer.convert_tokens_to_ids("</think>")
 
-        def reward(completions, available, target, **kwargs):
-            if cfg.get("record_rollouts", False):
-                group = options["num_generations"]
-                with (out / "rollouts.jsonl").open("a") as stream:
-                    for i in range(0, len(completions), group):
-                        row = dict(available=available[i], target=target[i], minimum=kwargs["minimum"][i])
-                        results = [prediction(row, text.partition("</think>")[2], cfg.max_resistors)
-                                   for text in completions[i:i + group]]
-                        lengths = [ids.index(end) if end in ids[:cfg.train_thinking_budget]
-                                   else cfg.train_thinking_budget for ids in kwargs["completion_ids"][i:i + group]]
-                        stats = {k: sum(r[k] for r in results) for k in ("valid", "exact", "optimal")}
-                        print(json.dumps(dict(row, **stats, mixed=needs_mixed_connections(row),
-                                              attempts=group, tokens=sum(lengths),
-                                              forced=lengths.count(cfg.train_thinking_budget))), file=stream)
-            if cfg.get("part_weight") is not None:
-                return curriculum_reward(completions, available, target, part_weight=cfg.part_weight,
-                                         size_weight=cfg.get("size_weight", 0), partial_scale=cfg.get("partial_scale", 1),
-                                         max_resistors=cfg.max_resistors, **kwargs)
-            return resistor_reward(completions, available, target, max_resistors=cfg.max_resistors, **kwargs)
+        import torch
 
-        model, _ = train_policy(
+        model, result = train_policy(
             model, tokenizer, training, cfg, out, options, thinking=True, budget=cfg.train_thinking_budget,
-            prompt_fn=partial(prompt, max_resistors=cfg.max_resistors), reward=reward,
+            prompt_fn=partial(prompt, max_resistors=cfg.max_resistors), reward=training_reward(cfg, tokenizer, out),
         )
         model.gradient_checkpointing_disable()
+        start = perf_counter()
         after = evaluate(model, tokenizer, rows, cfg, out / "after.jsonl")
         write_json(out / "after.json", after)
+        write_json(out / "runtime.json", dict(
+            training_seconds=result.metrics["train_runtime"], evaluation_seconds=perf_counter() - start,
+            steps=result.global_step, gpu=torch.cuda.get_device_name(),
+            peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30,
+            peak_reserved_gib=torch.cuda.max_memory_reserved() / 2**30,
+            versions={k: version(k) for k in ("torch", "trl", "transformers", "peft", "datasets", "accelerate")},
+        ))
         print(json.dumps(after, indent=2))
 
 

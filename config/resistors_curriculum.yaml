@@ -1,0 +1,48 @@
+# Shared model, validation, reward and GRPO settings. Weights follow sizes 2, 3, 4, 5.
+model: Qwen/Qwen3.5-4B
+revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+cache_dir: null
+seed: 2026
+eval_per_size: 32
+eval_batch_size: 64
+thinking_budget: 512
+train_thinking_budget: 512
+max_completion_length: 192
+max_resistors: 16
+mask_forced_close: true
+record_rollouts: true
+part_weight: 0.25
+size_weight: 0.10
+partial_scale: 0.40
+lora:
+  r: 16
+  lora_alpha: 32
+  target_modules: [q_proj, v_proj, in_proj_qkv, out_proj]
+training:
+  optim: adamw_torch_fused
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 10
+  num_generations: 4
+  temperature: 1.1
+  scale_rewards: group
+  beta: 0.005
+  lr_scheduler_type: cosine
+  warmup_steps: 0.05
+  logging_steps: 1
+  save_steps: 100
+  save_total_limit: null
+curriculum:
+  stratified: true
+stages:
+  fundamentals:
+    train_seed: 8101
+    curriculum: {weights: [40, 45, 10, 5], mixed_fraction: 0.50, integer_fraction: 0.50}
+    training: {max_steps: 600, learning_rate: 5.0e-5}
+  composition:
+    train_seed: 8102
+    curriculum: {weights: [10, 30, 35, 25], mixed_fraction: 0.70, integer_fraction: 0.40}
+    training: {max_steps: 1000, learning_rate: 4.0e-5}
+  complex:
+    train_seed: 8103
+    curriculum: {weights: [5, 10, 30, 55], mixed_fraction: 0.85, integer_fraction: 0.30}
+    training: {max_steps: 1500, learning_rate: 3.0e-5}

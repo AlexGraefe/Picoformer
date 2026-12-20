@@ -15,14 +15,19 @@ points at the cached instruct checkpoint in `/data/models`.
 
 ## Resistor network synthesis with Qwen3.5-4B
 
-The [resistor experiment](docs/resistors.md) generates solvable circuits and
-scores nested series and parallel expressions with exact arithmetic. The
-zero-shot model found a minimum-size solution on 78 of 128 problems. Run the
-benchmark on one GPU with the cached checkpoint, or add `--train` to train a
-LoRA adapter with GRPO and repeat the same evaluation.
+The [resistor experiment](docs/resistors.md) trains a LoRA adapter from the
+pretrained model using only rewards from a rational arithmetic checker.
+The [three-stage curriculum](config/resistors_curriculum.yaml) moves from
+simple combinations to nested series and parallel circuits. Each validation
+problem allows one greedy answer with up to 512 thinking tokens. Success
+requires an exact resistance with the fewest possible components.
+
+Run all 3,100 GRPO updates and three evaluations on one GPU with cached
+weights and a new output directory. See the [experiment report](docs/resistors-report.md)
+for the zero-shot and nine-stage comparisons.
 
 ```bash
-HF_HUB_OFFLINE=1 uv run --no-sync python -m picoformer.resistors_grpo --output-dir outputs/resistors/baseline
+HF_HUB_OFFLINE=1 uv run --no-sync python -m picoformer.resistors_replay --output-dir outputs/resistors/reproduction
 ```
 
 ## LoRA fine-tuning

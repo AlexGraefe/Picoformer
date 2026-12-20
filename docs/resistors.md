@@ -1,104 +1,62 @@
 # Resistor network synthesis with Qwen3.5-4B
 
-## Zero-shot benchmark
+Can a local language model design a small circuit that meets an exact resistance target? The [experiment report](resistors-report.md) compares a three-stage GRPO run with the unadapted model and a previous nine-stage run. All three use a 512-token thinking budget. The model generates one expression per problem, without tools, demonstrations, retries or candidate selection.
 
-Run from the repository root with the pinned Qwen checkpoint cached locally
-and one BF16 CUDA GPU. Choose a fresh output directory for each run.
+## Run locally
 
-```bash
-HF_HUB_OFFLINE=1 uv run --no-sync python -m picoformer.resistors_grpo --output-dir outputs/resistors/zero-shot
-uv run --no-sync python -m picoformer.resistors_grpo --rescore outputs/resistors/zero-shot/before.jsonl
-```
-
-The first command saves the configuration, decoded final answers and metrics.
-The second regenerates the seeded problems on CPU and checks the answers
-again. The [configuration](../config/resistors.yaml) pins the model revision
-and seed. Use `--thinking-budget N` to change the reasoning limit.
-
-Each problem offers three distinct values drawn from 100, 150, 220, 330, 470
-and 680 ohms, their multiples by 10 and 100, and 100000 ohms. The generator
-samples components with replacement and repeatedly combines two random
-subnetworks in series or parallel with equal probability. It keeps only
-the equivalent resistance as a reduced fraction or integer.
-
-The benchmark reserves 128 distinct sets of available values. It includes
-32 targets per minimum component count from two through five, half integer
-and half noninteger in each group. To certify a minimum of *n*, the generator
-builds a network with *n* leaves and rules out every smaller network by
-enumerating attainable resistances for all smaller binary splits. A connection
-with more than two branches can always be folded into binary connections.
-The model sees only the available values, target and task instructions.
-
-The model gets one greedy attempt, without demonstrations, retries or tools.
-At the 4096-token thinking limit, the evaluator closes the thinking block
-and allows 192 more tokens to answer. The checker accepts a single available
-integer or a nested expression using `series` and `parallel` with at least two
-arguments each. For instance, `series(1000, parallel(100, 100))` uses three
-resistors and gives 1050 ohms. The default safety limit is 16 components.
-Exactness uses rational equality. An optimal answer is exact and uses the
-minimum number of components. Invalid answers count as failures in every
-success rate. Median relative error is calculated over valid networks only.
-
-## Measured baseline
-
-On the December 18, 2026 run with seed 2026, the unadapted Qwen3.5-4B
-checkpoint solved **78 of 128 (60.9%)**. Every exact answer used the minimum
-number of components. CPU rescoring reproduced the counts.
-
-| Minimum components | Problems | Valid | Within 1% | Exact and minimal |
-| --- | ---: | ---: | ---: | ---: |
-| 2 | 32 | 32 | 32 | 32 |
-| 3 | 32 | 25 | 22 | 22 |
-| 4 | 32 | 21 | 14 | 13 |
-| 5 | 32 | 22 | 11 | 11 |
-| Total | 128 | 100 | 79 | 78 |
-
-The model solved 49/64 integer and 29/64 fractional targets. The clearest
-gap was on problems where every minimal solution needs both series and
-parallel connections. It solved 13/55 (23.6%) of those and 65/73 (89.0%)
-where a pure series or pure parallel network could be optimal. This split
-comes from checking all minimum-length multisets for a matching sum or
-reciprocal sum, independently of the sampled network. Problem size and
-target type also differ between these groups.
-
-The model reached the thinking limit on 116/128 attempts, including all
-96 problems needing at least three components. These results measure a
-fixed inference budget. Longer reasoning could change them. The balanced
-benchmark weights each size equally and does not estimate accuracy on a
-particular real-world mix of circuits. The main opportunity for GRPO is
-finding exact mixed networks and returning valid expressions. This run
-provides little evidence of a separate problem with component efficiency.
-
-## GRPO training
-
-Use `--train` for a paired experiment. The default command above only evaluates
-the base model. The first command below is a short integration check. The
-second runs the configured 128 steps.
+Run from the repository root in the locked uv environment, with the pinned Qwen checkpoint cached locally and a single BF16 CUDA GPU. The training command uses GPU 0 and samples device statistics with `nvidia-smi`. Each command that generates new results requires a fresh directory. The CPU scorer only needs the answer file and its adjacent `config.yaml`.
 
 ```bash
 export HF_HUB_OFFLINE=1
-uv run --no-sync python -m picoformer.resistors_grpo --train --max-steps 1 --eval-per-size 2 --thinking-budget 512 --output-dir outputs/resistors/smoke
-uv run --no-sync python -m picoformer.resistors_grpo --train --output-dir outputs/resistors/grpo
-uv run --no-sync python -m picoformer.resistors_grpo --rescore outputs/resistors/grpo/after.jsonl
+
+# Zero-shot benchmark at the same 512-token budget
+uv run --no-sync python -m picoformer.resistors_grpo --config config/resistors_512.yaml \
+  --output-dir outputs/resistors/new-baseline
+
+# Full curriculum, including preflight, three evaluations and CPU rescoring
+uv run --no-sync python -m picoformer.resistors_replay --output-dir outputs/resistors/reproduction
+
+# Standalone greedy evaluation of a saved adapter
+uv run --no-sync python -m picoformer.resistors_grpo --config config/resistors_512.yaml \
+  --adapter outputs/resistors/reproduction/complex/adapter --output-dir outputs/resistors/new-evaluation
+
+# Recheck saved answers without loading model weights
+uv run --no-sync python -m picoformer.resistors_grpo --rescore outputs/resistors/new-baseline/before.jsonl
+uv run --no-sync python -m picoformer.resistors_grpo --rescore outputs/resistors/reproduction/complex/after.jsonl
+
+# CPU tests for the task, training helpers and decoding
+uv run --no-sync python -m unittest tests.test_resistors tests.test_countdown tests.test_countdown_evaluate
 ```
 
-The generator reserves the evaluation sets first, then draws 2048 unique
-training prompts from the remaining value sets. Each target comes from a
-random network of two to five components. The trainer receives only the
-available values and target. The output may use any number of components
-from one through the configured limit, even if the generator used fewer.
+The standalone evaluations illustrate separate workflows. The curriculum command needs neither one. It performs one evaluation per stage and never trains from the historical adapters.
 
-For relative error `e = abs(R - target) / target` and component count `n`,
-a valid network earns `1 / (1 + e)`. An exact solution earns an additional
-`1 + 0.5 / n`. This keeps all exact solutions above all approximations and
-rewards smaller exact networks. Malformed expressions, unavailable values
-and networks exceeding the limit receive −1. The scorer uses only the
-expression after the thinking block and never executes model output.
+## What counts as a solution
 
-The single-GPU recipe trains a rank-16 LoRA adapter with four sampled
-completions per prompt and four prompts per optimizer step. Training
-allows 512 thinking tokens and masks forced closing tokens from the loss.
-Evaluation uses the same held-out prompts and decoding settings before
-and after training. The run saves the training inputs, logs, adapter and
-both sets of final answers and metrics. Compare runs with the same seed,
-evaluation set size and thinking budget.
+Each problem offers three distinct values drawn from 100, 150, 220, 330, 470 and 680 Ω, their multiples by 10 and 100, and 100000 Ω. The generator samples with replacement and repeatedly combines two random subnetworks in series or parallel. The prompt contains the three available values, target and task instructions. The model may reuse any value up to a total of 16 components.
+
+For example, `series(1000,parallel(100,100))` gives 1050 Ω using three components. The [checker](../picoformer/resistors.py) parses a single available integer or nested `series` and `parallel` calls with at least two arguments. It operates on rational numbers and never executes model output. An **optimal** prediction is exact and uses the verified minimum number of components. An invalid expression fails every accuracy measure.
+
+The generator witnesses a solution of size *n*. To certify minimality, it builds the sets of attainable resistances for all smaller binary splits. Connections with more branches can be folded into binary connections. A target is **mixed** if no multiset of *n* allowed components achieves it through a pure sum or reciprocal sum. A target with any pure optimum is **unmixed**, even when a mixed optimum also exists. These checks happen in the data generator and scorer. The model receives no minimum, topology label, multiset or worked solution.
+
+Validation uses the original seed 2026 and 128 distinct sets of available values. Each minimum size from two to five has 16 integer and 16 fractional targets. The evaluator preserves the original greedy decoding procedure, including the forced thinking closure at 512 tokens and 192-token answer allowance. It saves final answers and token counts without reasoning traces.
+
+## Training recipe
+
+The [curriculum configuration](../config/resistors_curriculum.yaml) defines all stages. The [runner](../picoformer/resistors_replay.py) derives the number of prompts from each stage's step budget and batch size. It reserves all 128 validation triples, generates all stages before training and rejects repeated (values, target) pairs across the run. It rounds cumulative proportions to whole prompts and shuffles the strata with a separate seed per stage.
+
+| Stage | Steps | Prompts | Shares for 2 / 3 / 4 / 5 (%) | Mixed among 3–5 | Fractional | Peak LR | Seed |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| Fundamentals | 600 | 6,000 | 40 / 45 / 10 / 5 | 50% | 50% | 5e-5 | 8101 |
+| Composition | 1,000 | 10,000 | 10 / 30 / 35 / 25 | 70% | 60% | 4e-5 | 8102 |
+| Complex | 1,500 | 15,000 | 5 / 10 / 30 / 55 | 85% | 70% | 3e-5 | 8103 |
+
+The initial policy is the pretrained Qwen model. Each subsequent stage loads the preceding LoRA weights, starts a new AdamW optimizer, warms up over 5% of the stage and follows cosine decay. The rank-16 adapter has alpha 32 and targets `q_proj`, `v_proj`, `in_proj_qkv` and `out_proj`. Each update uses 10 prompts with four sampled completions each, temperature 1.1, group reward normalization and KL weight 0.005. The [training code](../picoformer/countdown_grpo.py) masks externally inserted delimiters in the loss.
+
+All three stages use the same reward. Invalid outputs earn −0.25, exact nonminimal answers earn 1.5, and all exact minimum-size answers earn 2.0. Other valid expressions earn
+`0.4 × (0.65 P + 0.25 C + 0.10 N)`. Here *P* is −log₁₀(relative error) divided by six and clipped to [0, 1], *C* is multiset F1 overlap with the sampled components, and *N* indicates a minimum-size prediction. No reasoning-length bonus is used. See [the report](resistors-report.md) for the objective and analysis.
+
+## Artifacts
+
+The run root holds `validation.json`, resolved per-stage YAML files, precomputed input JSON files, console logs and GPU CSV samples. Each stage directory contains its effective `config.yaml`, `training_rows.json`, group statistics in `rollouts.jsonl`, full optimizer logs in `training.json`, timing and package versions in `runtime.json`, recovery checkpoints every 100 steps and the final `adapter/`. The greedy answers are in `after.jsonl`. The runner checks `after.json` against a fresh CPU rescore saved in `rescored.json`.
+
+The historical [base configuration](../config/resistors_512.yaml) and [nine-stage overrides](../config/resistors_512_stages.yaml) remain available for provenance. The original [4096-token configuration](../config/resistors.yaml) produced 78/128 optimal zero-shot solutions on December 18, 2026. Its longer budget makes that result unsuitable as the baseline for this comparison.

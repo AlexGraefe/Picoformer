@@ -96,7 +96,25 @@ def training_rows(seed, count, evaluation):
     raise ValueError("Could not sample enough distinct training problems")
 
 
-def curriculum_rows(seed, count, evaluation, weights, mixed_fraction, integer_fraction=None):
+def strata(count, weights, mixed_fraction, integer_fraction):
+    """Round cumulative quotas so each marginal total is preserved to the nearest row."""
+    total = eligible = mixed_total = assigned = 0
+    for size, weight in enumerate(weights, 2):
+        total += weight
+        n = round(count * total / sum(weights)) - assigned
+        if size > 2:
+            eligible += n
+        mixed = round(eligible * mixed_fraction) - mixed_total
+        mixed_total += mixed
+        for flag, amount in ((False, n - mixed), (True, mixed)):
+            integers = round((assigned + amount) * integer_fraction) - round(assigned * integer_fraction)
+            assigned += amount
+            for i in range(amount):
+                yield size, flag, i < integers
+
+
+def curriculum_rows(seed, count, evaluation, weights, mixed_fraction, integer_fraction=None,
+                    *, excluded=(), stratified=False):
     """Sample minimum sizes 2..5, with a controllable mixed share for sizes 3..5.
 
     Only the training reward sees the sampled multiset. The prompt never receives
@@ -109,12 +127,20 @@ def curriculum_rows(seed, count, evaluation, weights, mixed_fraction, integer_fr
     rng = random.Random(seed)
     held_out = {tuple(row["available"]) for row in evaluation}
     pool = [values for values in combinations(VALUES, 3) if values not in held_out]
-    seen = set()
+    seen = {(tuple(row["available"]), Fraction(row["target"])) for row in excluded}
     rows = []
-    for _ in range(count):
-        size = rng.choices(range(2, 6), weights)[0]
-        mixed = size > 2 and rng.random() < mixed_fraction
-        integer = None if integer_fraction is None else rng.random() < integer_fraction
+    if stratified:
+        if integer_fraction is None:
+            raise ValueError("Stratified sampling requires integer_fraction")
+        plan = list(strata(count, weights, mixed_fraction, integer_fraction))
+        rng.shuffle(plan)
+    for i in range(count):
+        if stratified:
+            size, mixed, integer = plan[i]
+        else:
+            size = rng.choices(range(2, 6), weights)[0]
+            mixed = size > 2 and rng.random() < mixed_fraction
+            integer = None if integer_fraction is None else rng.random() < integer_fraction
         for _ in range(5000):
             available = rng.choice(pool)
             parts = [rng.choice(available) for _ in range(size)]
@@ -129,7 +155,7 @@ def curriculum_rows(seed, count, evaluation, weights, mixed_fraction, integer_fr
                 seen.add((available, target))
                 break
         else:
-            raise ValueError("Could not sample enough unique problems for this curriculum")
+            raise ValueError(f"Could not sample enough unique problems for {size=}, {mixed=}, {integer=}")
     return rows
 
 
