@@ -1,0 +1,38 @@
+# Independent continuation from the nine-stage adapter. No credit for near misses.
+model: Qwen/Qwen3.5-4B
+revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+cache_dir: null
+initial_adapter: outputs/resistors/precision512/adapter
+seed: 2026
+eval_per_size: 32
+eval_batch_size: 64
+thinking_budget: 1024
+train_thinking_budget: 1024
+max_completion_length: 192
+max_resistors: 16
+mask_forced_close: true
+record_rollouts: true
+train_seed: 7242
+train_size: 192
+curriculum:
+  stratified: true
+  weights: [1, 2, 4, 7]
+  mixed_fraction: 0.68
+  integer_fraction: 0.42
+part_weight: 0
+size_weight: 0
+partial_scale: 0
+training:
+  max_steps: 24
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 8
+  num_generations: 4
+  temperature: 1.08
+  scale_rewards: group
+  beta: 0.006
+  learning_rate: 8.0e-6
+  warmup_steps: 2
+  lr_scheduler_type: cosine
+  logging_steps: 1
+  save_steps: 12
+  save_total_limit: 2

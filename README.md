@@ -22,12 +22,20 @@ simple combinations to nested series and parallel circuits. Each validation
 problem allows one greedy answer with up to 512 thinking tokens. Success
 requires an exact resistance with the fewest possible components.
 
+On 128 held-out problems the three-stage run improved from **39 to 83**
+optimal solutions. The prior nine-stage policy solved **92** at the same
+budget. At 1,024 and 4,096 thinking tokens the three-stage adapter solved
+87 and 92, while the nine-stage adapter solved 97 and 98.
+[Rescore the saved answers](docs/resistors-results/) on CPU
+without downloading model weights.
+
 Run all 3,100 GRPO updates and three evaluations on one GPU with cached
 weights and a new output directory. See the [experiment report](docs/resistors-report.md)
 for the zero-shot and nine-stage comparisons.
 
 ```bash
 HF_HUB_OFFLINE=1 uv run --no-sync python -m picoformer.resistors_replay --output-dir outputs/resistors/reproduction
+uv run --no-sync python -m picoformer.resistors_grpo --rescore docs/resistors-results/complex.jsonl
 ```
 
 ## LoRA fine-tuning

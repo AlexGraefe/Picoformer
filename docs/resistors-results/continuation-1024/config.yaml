@@ -1,0 +1,8 @@
+model: Qwen/Qwen3.5-4B
+revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+seed: 2026
+eval_per_size: 32
+eval_batch_size: 64
+thinking_budget: 1024
+max_completion_length: 192
+max_resistors: 16

@@ -250,3 +250,35 @@ class ResistorTest(unittest.TestCase):
                 path.write_text("\n".join(bad))
                 with self.assertRaises(ValueError):
                     rescore(path)
+
+    def test_published_answers_rescore_at_their_declared_budgets(self):
+        root = Path(__file__).resolve().parents[1] / "docs" / "resistors-results"
+        scores = {
+            "zero-shot": (512, 39), "nine-stage": (512, 92), "fundamentals": (512, 69),
+            "composition": (512, 76), "complex": (512, 83), "horizon-1024/final": (1024, 87),
+            "horizon-4096/final": (4096, 92), "horizon-4096/zero-shot": (4096, 78),
+            "horizon-1024/nine-stage": (1024, 97), "horizon-4096/nine-stage": (4096, 98),
+            "continuation-1024/partial-16": (1024, 95), "continuation-1024/partial-32": (1024, 93),
+            "continuation-1024/partial-48": (1024, 93), "continuation-1024/exact-12": (1024, 97),
+            "continuation-1024/exact-24": (1024, 96),
+        }
+        for name, (budget, expected) in scores.items():
+            path = root / f"{name}.jsonl"
+            with self.subTest(name=name):
+                cfg = OmegaConf.load(path.parent / "config.yaml")
+                self.assertEqual((cfg.seed, cfg.thinking_budget, cfg.max_completion_length), (2026, budget, 192))
+                report = rescore(path)
+                self.assertEqual((report["all"]["n"], report["all"]["optimal"]), (128, expected))
+                self.assertLessEqual(report["mean_thinking_tokens"], budget)
+
+    def test_rescore_rejects_thinking_length_outside_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "after.jsonl"
+            cfg = OmegaConf.create(dict(seed=42, eval_per_size=1, max_resistors=16, thinking_budget=512))
+            OmegaConf.save(cfg, path.parent / "config.yaml")
+            for length in (-1, 513):
+                rows = [dict(r, answer="invalid", trace_tokens=length, forced_close=True)
+                        for r in evaluation_rows(cfg.seed, cfg.eval_per_size)]
+                path.write_text("\n".join(map(json.dumps, rows)))
+                with self.assertRaisesRegex(ValueError, "budget"):
+                    rescore(path)

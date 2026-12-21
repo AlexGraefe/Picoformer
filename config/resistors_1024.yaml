@@ -1,0 +1,38 @@
+# Continue the nine-stage adapter with the same reward and answer allowance.
+model: Qwen/Qwen3.5-4B
+revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+cache_dir: null
+initial_adapter: outputs/resistors/precision512/adapter
+seed: 2026
+eval_per_size: 32
+eval_batch_size: 64
+thinking_budget: 1024
+train_thinking_budget: 1024
+max_completion_length: 192
+max_resistors: 16
+mask_forced_close: true
+record_rollouts: true
+train_seed: 7241
+train_size: 384
+curriculum:
+  stratified: true
+  weights: [1, 2, 4, 6]
+  mixed_fraction: 0.84
+  integer_fraction: 0.32
+part_weight: 0.25
+size_weight: 0.10
+partial_scale: 0.40
+training:
+  max_steps: 48
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 8
+  num_generations: 4
+  temperature: 1.12
+  scale_rewards: group
+  beta: 0.006
+  learning_rate: 1.5e-5
+  warmup_steps: 3
+  lr_scheduler_type: cosine
+  logging_steps: 1
+  save_steps: 16
+  save_total_limit: 3

@@ -32,9 +32,10 @@ def summarize(rows):
     mixed, simple = [], []
     for row in rows:
         (mixed if needs_mixed_connections(row) else simple).append(row)
+    lengths = [row.get("trace_tokens") for row in rows]
     return {
         "all": metrics(rows),
-        "mean_thinking_tokens": mean(r["trace_tokens"] for r in rows) if rows and rows[0].get("trace_tokens") is not None else None,
+        "mean_thinking_tokens": mean(lengths) if lengths and None not in lengths else None,
         "by_minimum": {str(n): metrics([r for r in rows if r["minimum"] == n]) for n in range(2, 6)},
         "by_size_and_connection": {
             str(n): {key: metrics([r for r in subset if r["minimum"] == n])
@@ -78,8 +79,11 @@ def rescore(path):
             saved = json.loads(line)
             if any(saved[key] != value for key, value in row.items()):
                 raise ValueError("Saved problems differ from the seeded benchmark")
+            length = saved.get("trace_tokens")
+            if length is not None and not 0 <= length <= cfg.thinking_budget:
+                raise ValueError("Saved thinking length exceeds the configured budget")
             result = prediction(row, saved["answer"], cfg.max_resistors)
-            results.append(dict(result, forced_close=saved["forced_close"], trace_tokens=saved.get("trace_tokens")))
+            results.append(dict(result, forced_close=saved["forced_close"], trace_tokens=length))
     return summarize(results)
 
 

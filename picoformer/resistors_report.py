@@ -51,22 +51,13 @@ def learning_curve(folder, cfg, start, block_size=25):
                    **{k: mean(r[k] for r in block) for k in (*METRICS, "thinking", "forced")})
 
 
-def export(run, destination, base, previous):
+def export_answers(inputs, destination):
+    """Keep only answer text, problem identity and decoding metadata for CPU verification."""
     destination.mkdir(parents=True, exist_ok=True)
-    inputs = {"zero-shot": base / "before.jsonl", "nine-stage": previous / "after.jsonl"}
-    offset = 0
-    curve = []
-    for folder, cfg in stages(run):
-        inputs[folder.name] = folder / "after.jsonl"
-        curve.extend(learning_curve(folder, cfg, offset))
-        offset += cfg.training.max_steps
-    with (destination / "training.csv").open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=curve[0], lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(curve)
     fields = ("seed", "eval_per_size", "model", "revision", "thinking_budget", "max_completion_length",
               "eval_batch_size", "max_resistors")
-    common = OmegaConf.masked_copy(OmegaConf.load(base / "config.yaml"), fields)
+    first = next(iter(inputs.values()))
+    common = OmegaConf.masked_copy(OmegaConf.load(first.parent / "config.yaml"), fields)
     OmegaConf.save(common, destination / "config.yaml")
     for name, path in inputs.items():
         if OmegaConf.masked_copy(OmegaConf.load(path.parent / "config.yaml"), fields) != common:
@@ -80,6 +71,31 @@ def export(run, destination, base, previous):
         recorded = json.loads(path.with_suffix(".json").read_text())
         if any(scores[k] != value for k, value in recorded.items()):
             raise ValueError(f"CPU rescore disagrees at {path}")
+
+
+def export(run, destination, base, previous, long_baseline=None, previous_horizons=None):
+    inputs = {"zero-shot": base / "before.jsonl", "nine-stage": previous / "after.jsonl"}
+    offset = 0
+    curve = []
+    for folder, cfg in stages(run):
+        inputs[folder.name] = folder / "after.jsonl"
+        curve.extend(learning_curve(folder, cfg, offset))
+        offset += cfg.training.max_steps
+    export_answers(inputs, destination)
+    if long_baseline:
+        budget = OmegaConf.load(long_baseline / "config.yaml").thinking_budget
+    for folder in run.glob("horizon-*"):
+        if folder.is_dir():
+            answers = {"final": folder / "after.jsonl"}
+            if previous_horizons:
+                answers["nine-stage"] = previous_horizons / folder.name / "after.jsonl"
+            if long_baseline and folder.name == f"horizon-{budget}":
+                answers["zero-shot"] = long_baseline / "before.jsonl"
+            export_answers(answers, destination / folder.name)
+    with (destination / "training.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=curve[0], lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(curve)
 
 
 def plot(directory):
@@ -138,10 +154,12 @@ def main():
     parser.add_argument("--run", type=Path, help="Export from local training artifacts before plotting")
     parser.add_argument("--base", type=Path, default=Path("outputs/resistors/base512"))
     parser.add_argument("--previous", type=Path, default=Path("outputs/resistors/precision512"))
+    parser.add_argument("--long-baseline", type=Path, help="Optional baseline for a longer thinking budget")
+    parser.add_argument("--previous-horizons", type=Path, help="Matching horizon-* evaluations of the previous adapter")
     parser.add_argument("--directory", type=Path, default=Path("docs/resistors-results"))
     args = parser.parse_args()
     if args.run:
-        export(args.run, args.directory, args.base, args.previous)
+        export(args.run, args.directory, args.base, args.previous, args.long_baseline, args.previous_horizons)
     plot(args.directory)
 
 

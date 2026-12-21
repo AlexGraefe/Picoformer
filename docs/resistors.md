@@ -2,9 +2,26 @@
 
 Can a local language model design a small circuit that meets an exact resistance target? The [experiment report](resistors-report.md) compares a three-stage GRPO run with the unadapted model and a previous nine-stage run. All three use a 512-token thinking budget. The model generates one expression per problem, without tools, demonstrations, retries or candidate selection.
 
+At 512 tokens, the three stages solved **69, 76 and 83 of 128** problems. The unadapted model solved 39 and the previous winner solved 92. At 1,024 and 4,096 tokens, the final three-stage adapter solved 87 and 92 problems, while the nine-stage adapter solved 97 and 98. The [full breakdown](resistors-report.md#does-the-trained-policy-benefit-from-more-thinking-time) separates those larger inference budgets from the primary comparison.
+
+To check the published results directly from [the saved answers](resistors-results/), run these CPU-only commands.
+
+```bash
+uv run --no-sync python -m picoformer.resistors_grpo --rescore docs/resistors-results/complex.jsonl
+uv run --no-sync python -m picoformer.resistors_grpo --rescore docs/resistors-results/horizon-4096/final.jsonl
+```
+
 ## Run locally
 
-Run from the repository root in the locked uv environment, with the pinned Qwen checkpoint cached locally and a single BF16 CUDA GPU. The training command uses GPU 0 and samples device statistics with `nvidia-smi`. Each command that generates new results requires a fresh directory. The CPU scorer only needs the answer file and its adjacent `config.yaml`.
+Run from the repository root with the pinned Qwen checkpoint cached locally and a single BF16 CUDA GPU. The training command uses GPU 0 and samples device statistics with `nvidia-smi`. Each command that generates new results requires a fresh directory. The CPU scorer only needs the answer file and its adjacent `config.yaml`.
+
+The local training environment differed from the project-wide `uv.lock`. For a fresh Linux environment, use the [measured package versions](resistors-results/requirements.txt) and a new path. Keep `UV_PROJECT_ENVIRONMENT` set in the shell that runs the commands. Add `--offline` to the setup commands if all packages are cached.
+
+```bash
+export UV_PROJECT_ENVIRONMENT="$PWD/.venv-resistors"
+uv venv --python 3.14.5 "$UV_PROJECT_ENVIRONMENT"
+uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" -r docs/resistors-results/requirements.txt
+```
 
 ```bash
 export HF_HUB_OFFLINE=1
@@ -25,7 +42,7 @@ uv run --no-sync python -m picoformer.resistors_grpo --rescore outputs/resistors
 uv run --no-sync python -m picoformer.resistors_grpo --rescore outputs/resistors/reproduction/complex/after.jsonl
 
 # CPU tests for the task, training helpers and decoding
-uv run --no-sync python -m unittest tests.test_resistors tests.test_countdown tests.test_countdown_evaluate
+uv run --no-sync python -m unittest tests.test_resistors tests.test_countdown tests.test_countdown_evaluate tests.test_countdown_four
 ```
 
 The standalone evaluations illustrate separate workflows. The curriculum command needs neither one. It performs one evaluation per stage and never trains from the historical adapters.
@@ -54,6 +71,41 @@ The initial policy is the pretrained Qwen model. Each subsequent stage loads the
 
 All three stages use the same reward. Invalid outputs earn −0.25, exact nonminimal answers earn 1.5, and all exact minimum-size answers earn 2.0. Other valid expressions earn
 `0.4 × (0.65 P + 0.25 C + 0.10 N)`. Here *P* is −log₁₀(relative error) divided by six and clipped to [0, 1], *C* is multiset F1 overlap with the sampled components, and *N* indicates a minimum-size prediction. No reasoning-length bonus is used. See [the report](resistors-report.md) for the objective and analysis.
+
+## Continuing the nine-stage adapter at 1,024 tokens
+
+Two independent GRPO runs started from `outputs/resistors/precision512/adapter`. Both allowed 1,024 thinking tokens during training and greedy evaluation, plus the same 192-token answer allowance. Each update sampled four completions on each of eight prompts. The 576 new prompts excluded the 128 validation triples and every problem prepared for the nine stages.
+
+The [48-step run](../config/resistors_1024.yaml) kept the final stage's partial reward and used a peak learning rate of 1.5e-5. The [24-step run](../config/resistors_1024_exact.yaml) gave no partial credit for near misses, reduced the peak rate to 8e-6 and increased the share of single-operation problems. Each run started a fresh optimizer.
+
+| Adapter at 1,024 tokens | Validation optimal by step | Selected step | New targets optimal |
+| --- | --- | ---: | ---: |
+| Original nine-stage | 97/128 | — | 90/128 |
+| Partial reward | 95, 93, 93 of 128 at steps 16, 32, 48 | 16 | 88/128 |
+| No partial credit | 97, 96 of 128 at steps 12, 24 | 12 | 93/128 |
+
+Each run's highest validation score determined which checkpoint to check on 128 new targets. With seed 20261221, we resampled each target on its original held-out resistor triple while matching minimum size, integer or fractional target type and mixed-connection requirement. Step 12 tied the original on validation, gaining two four-resistor solves and losing two five-resistor solves. On the new targets it gained five solves and lost two. This small difference on reused triples leaves the generalization gain uncertain.
+
+The local adapter at `outputs/resistors/nine-stage/selected1024/adapter` contains the step-12 weights. Its adjacent `config.yaml` selects that adapter for evaluation. The [five validation answer files](resistors-results/continuation-1024/) can be rescored on CPU.
+
+```bash
+uv run --no-sync python -m picoformer.resistors_grpo --rescore docs/resistors-results/continuation-1024/exact-12.jsonl
+HF_HUB_OFFLINE=1 uv run --no-sync python -m picoformer.resistors_grpo \
+  --config outputs/resistors/nine-stage/selected1024/config.yaml --output-dir outputs/resistors/check-selected1024
+```
+
+To repeat the runs with the local parent and saved inputs, choose fresh output directories. The CLI flag `--thinking-budget` changes evaluation only. The YAML files set both budgets.
+
+```bash
+export HF_HUB_OFFLINE=1
+root=outputs/resistors/nine-stage
+uv run --no-sync python -m picoformer.resistors_grpo --train --skip-baseline \
+  --config config/resistors_1024.yaml --training-rows "$root/continuation-inputs.json" \
+  --output-dir "$root/repeat-continue1024"
+uv run --no-sync python -m picoformer.resistors_grpo --train --skip-baseline \
+  --config config/resistors_1024_exact.yaml --training-rows "$root/exact-inputs.json" \
+  --output-dir "$root/repeat-exact1024"
+```
 
 ## Artifacts
 
