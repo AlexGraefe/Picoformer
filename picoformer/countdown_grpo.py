@@ -136,8 +136,8 @@ def training_options(training, world_size: int) -> dict:
     return options
 
 
-def policy_mask(completion_ids, budget, end, closing_length, answer_tokens=None):
-    """Keep forced closing tokens in attention, but exclude them from policy gradients."""
+def policy_mask(completion_ids, budget, end, closing_length, answer_tokens=None, thinking_weight=1.0):
+    """Exclude forced tokens and optionally downweight reasoning relative to the final answer."""
     import torch
 
     mask = torch.ones_like(completion_ids)
@@ -147,6 +147,11 @@ def policy_mask(completion_ids, budget, end, closing_length, answer_tokens=None)
         first_end = (completion_ids == end).int().argmax(dim=1)
         positions = torch.arange(completion_ids.shape[1], device=mask.device)
         mask[~forced[:, None] & (positions > first_end[:, None] + answer_tokens)] = 0
+    if thinking_weight != 1.0:
+        if not 0 < thinking_weight <= 1:
+            raise ValueError("thinking_weight must be in (0, 1]")
+        before_close = (completion_ids == end).cumsum(dim=1) == 0
+        mask = mask.float().masked_fill(before_close & (mask != 0), thinking_weight)
     return mask
 
 
@@ -265,7 +270,7 @@ def train_policy(model, tokenizer, rows, cfg, out, options, *, prompt_fn, reward
                 batch = super()._generate_and_score_completions(inputs)
                 # TRL's tool mask excludes externally supplied tokens from the loss.
                 batch["tool_mask"] = policy_mask(batch["completion_ids"], budget, end, len(closing),
-                                                 cfg.max_completion_length)
+                                                 cfg.max_completion_length, cfg.get("thinking_weight", 1.0))
                 return batch
 
         trainer_class = BudgetTrainer

@@ -110,6 +110,8 @@ def plot(records):
 
 
 def outcome(row):
+    if not row.get("finished", True):
+        return r"\textcolor{bad}{Truncated}"
     try:
         value = evaluate_expression(row["answer"], row["numbers"])
     except (ValueError, ZeroDivisionError):
@@ -186,7 +188,10 @@ Model & Direct answer & Result & With thinking & Result \\
                         cells.append(rf"\texttt{{{answer}}}")
                     else:
                         cells.append(rf"\hyperlink{{{tag}}}{{\textcolor{{blue}}{{See full reply}}}}")
-                    cells.append(outcome(row).replace("Invalid expression", "Invalid"))
+                    result = outcome(row).replace("Invalid expression", "Invalid")
+                    if row.get("forced_close"):
+                        result += r"\newline{\scriptsize\color{bad}Thinking limit}"
+                    cells.append(result)
                 yield " & ".join(cells) + r" \\"
             yield r"\end{tabular*}}"
 
@@ -221,9 +226,10 @@ for every model using seed 2026.\par\medskip
 Each entry pairs the original test answer with a separate response to the same
 prompt with thinking enabled (seed 2026, temperature 0.6, top-p 0.95, top-k 20).
 The trace is the text Qwen emitted inside its thinking block. This second answer
-does not affect the score. At 4,096 thinking tokens, the decoder closes the block
-and allows up to 128 more tokens. The pages flag these limits. Mistakes and
-repetitions are retained.\par
+does not affect the score. Thinking limit means the decoder closed the block at
+4,096 thinking tokens and let the model continue generating an answer. Truncated
+means the reply hit the overall generation limit before emitting an end token.
+Mistakes and repetitions are retained.\par
 \medskip
 {\small\color{muted}pp = percentage points. Wrong means the expression has a different value.
 Invalid means it violates the expression or number rules.}\par\medskip
@@ -251,14 +257,16 @@ Invalid means it violates the expression or number rules.}\par\medskip
 \heading{{Scored test answer\hfill {outcome(direct)}}}
 \reply{{{tag}-direct.txt}}
 \heading{{Answer with thinking enabled\hfill {outcome(thinking)}}}
-\reply{{{tag}-final.txt}}
-\heading{{Thinking trace\hfill {thinking['trace_tokens']:,} tokens}}
 """)
             if thinking["forced_close"]:
-                parts.append(r"{\small\color{bad}The decoder closed the thinking block at the token limit.}\par")
+                parts.append(r"{\small\color{bad}Thinking limit reached. The decoder closed the thinking block and let the model continue.}\par")
             if not thinking["finished"]:
                 parts.append(r"{\small\color{bad}The reply reached the generation limit.}\par")
-            parts.append(rf"\reply{{{tag}-trace.txt}}")
+            parts.append(rf"""
+\reply{{{tag}-final.txt}}
+\heading{{Thinking trace\hfill {thinking['trace_tokens']:,} tokens}}
+\reply{{{tag}-trace.txt}}
+""")
     parts.append(r"\end{document}")
     (folder / "answers.tex").write_text("\n".join(parts))
     for _ in range(2):
